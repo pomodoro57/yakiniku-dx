@@ -144,6 +144,7 @@ MENU_PRESETS = {
         ("神戸ビーフセット スペシャル", 41000),  # S2
         ("特選三種",                    9000),  # S3
         ("上物三種",                    6000),  # S4
+        ("特上三種",                    7900),  # S6（2027年から）
     ],
     "🥬 野菜・ナムル": [
         ("チシャ菜",     380),   # G1
@@ -155,6 +156,9 @@ MENU_PRESETS = {
         ("ネギ",         100),   # G7
         ("ししとう",     400),   # G8
         ("玉ねぎ",       600),   # G9
+        ("センマイナムル", 500), # G10（2027年から）
+        ("大根ナムル",     500), # G11（2027年から）
+        ("胡瓜ナムル",     500), # G12（2027年から）
     ],
     "🥣 キムチ": [
         ("キムチ盛合せ", 700),   # F1
@@ -229,6 +233,27 @@ MENU_PRESETS = {
 
 # 全メニューフラットdict（OCRマッチング・手入力用）
 ALL_MENUS = {name: price for items in MENU_PRESETS.values() for name, price in items}
+
+
+def menus_for(visit_date):
+    """来店日の時点のメニューと単価（価格表は dx_addon.py）。MENU_PRESETS は並び順とカテゴリに使う。"""
+    return {
+        category: [(n, dx.price_of(dx.code_of(n), visit_date))
+                   for n, _ in items if dx.is_sold(dx.code_of(n), visit_date)]
+        for category, items in MENU_PRESETS.items()
+    }
+
+
+def flat_menus(visit_date):
+    return {n: p for items in menus_for(visit_date).values() for n, p in items}
+
+
+def reprice(items, visit_date):
+    """カートや読み取り結果の単価を来店日に合わせる（手入力の品はそのまま）。"""
+    for it in items or []:
+        code = dx.code_of(it["menu_name"])
+        if code and not it.get("manual"):
+            it["unit_price"] = dx.price_of(code, visit_date)
 
 # ============================================================
 # データ管理関数
@@ -605,7 +630,7 @@ def generate_excel(df):
 # AI/OCR 伝票読み取り関数
 # ============================================================
 
-def ocr_receipt_with_gemini(image_bytes, api_key):
+def ocr_receipt_with_gemini(image_bytes, api_key, default_date=None):
     """
     コード方式のOCR。
     メニューコード表・国籍コード表をプロンプトに渡すため、
@@ -616,11 +641,11 @@ def ocr_receipt_with_gemini(image_bytes, api_key):
     genai.configure(api_key=api_key)
     model = genai.GenerativeModel(GEMINI_MODEL)
     img = Image.open(io.BytesIO(image_bytes))
-    response = model.generate_content([dx.build_ocr_prompt(), img])
+    response = model.generate_content([dx.build_ocr_prompt(default_date), img])
     return dx.parse_ocr_response(response.text)
 
 
-def match_menu_to_presets(ocr_result):
+def match_menu_to_presets(ocr_result, visit_date=None):
     """新形式（辞書）・旧形式（配列）どちらでも受け取れる。"""
     items = ocr_result.get("items", []) if isinstance(ocr_result, dict) else ocr_result
 
@@ -633,7 +658,7 @@ def match_menu_to_presets(ocr_result):
             matched.append({
                 "menu_name":  name,
                 "quantity":   qty,
-                "unit_price": ALL_MENUS.get(name, dx.price_of(code)),
+                "unit_price": dx.price_of(code, visit_date),
                 "code":       code,
                 "confidence": item.get("confidence", ""),
             })
@@ -691,10 +716,15 @@ if st.session_state.pop("_reset_sidebar", False):
     st.session_state["sidebar_time"] = ""
 
 st.sidebar.subheader("来店情報")
+# 来店日は価格に関わるので、フォームの外に置いて変更がすぐ反映されるようにする
+visit_date  = st.sidebar.date_input("📅 来店日", value=date.today())
+if visit_date >= dx.PRICE_CHANGE_DATE:
+    st.sidebar.info("💴 2027年1月からの新価格です")
+else:
+    st.sidebar.warning("💴 2026年の旧価格です")
+reprice(st.session_state.cart, visit_date)
+reprice(st.session_state.ocr_results, visit_date)
 with st.sidebar.form("sidebar_form"):
-    visit_date  = st.date_input("📅 来店日", value=date.today())
-    # 来店日が2026/6/1以前なら¥800、6/2以降なら¥950
-    beer_large_price = 800 if visit_date <= date(2026, 6, 1) else 950
     visit_time_raw = st.text_input("🕐 来店時間", key="sidebar_time", placeholder="例：19:30",
                                    help="24時間表記で入力（19:30、1930、19時30分でもOK）。6:50のように午前の時刻を書くと、営業時間から午後（18:50）とみなします。")
     table_num   = st.text_input("🪑 テーブル番号", placeholder="例：3、A-2")
@@ -748,8 +778,8 @@ else:
             with st.spinner("AI読み取り中..."):
                 try:
                     image_bytes = uploaded_img.read()
-                    ocr_result = ocr_receipt_with_gemini(image_bytes, gemini_api_key)
-                    matched, unmatched = match_menu_to_presets(ocr_result)
+                    ocr_result = ocr_receipt_with_gemini(image_bytes, gemini_api_key, visit_date)
+                    matched, unmatched = match_menu_to_presets(ocr_result, visit_date)
                     st.session_state.ocr_results   = matched
                     st.session_state.ocr_unmatched = unmatched
                     st.session_state.ocr_raw       = (
@@ -772,11 +802,14 @@ else:
 
         # コード表・金額との照合による警告
         _warn_src = st.session_state.get("ocr_header") or st.session_state.get("ocr_raw", [])
-        for _w in dx.validate_ocr(_warn_src):
+        for _w in dx.validate_ocr(_warn_src, visit_date):
             st.sidebar.warning(_w)
 
         # AIが読み取った来店情報（サイドバー上部の入力欄と違えば知らせる）
         _h = st.session_state.get("ocr_header", {})
+        _ai_date = dx.resolve_visit_date(_h.get("visit_date")) if _h else None
+        if _ai_date and _ai_date != visit_date:
+            st.sidebar.warning(f"📅 伝票の日付（{_ai_date}）と来店日（{visit_date}）が違います。価格は来店日で決まります")
         if _h:
             _bits = []
             if _h.get("visit_date"):       _bits.append(f"日付 {_h['visit_date']}")
@@ -802,8 +835,8 @@ else:
 
         if st.session_state.ocr_unmatched:
             st.sidebar.markdown("**⚠️ 手動で対応メニューを選択してください**")
-            all_menu_labels = ["（スキップ）"] + [f"{n}　¥{p:,}" for n, p in ALL_MENUS.items()]
-            all_menu_list = list(ALL_MENUS.items())
+            all_menu_labels = ["（スキップ）"] + [f"{n}　¥{p:,}" for n, p in flat_menus(visit_date).items()]
+            all_menu_list = list(flat_menus(visit_date).items())
             for i, unk in enumerate(st.session_state.ocr_unmatched):
                 st.sidebar.caption(f"読み取り: 「{unk['menu_name']}」× {unk['quantity']}")
                 sel = st.sidebar.selectbox("対応メニュー", options=all_menu_labels, key=f"ocr_fallback_{i}")
@@ -842,19 +875,11 @@ st.sidebar.markdown("---")
 st.sidebar.subheader("🍖 メニュー選択")
 st.sidebar.caption("ボタンを押すと即カートに追加。同じメニューを押すと数量+1")
 
-# 生ビール大の価格告知（来店日連動）
-if beer_large_price == 800:
-    st.sidebar.info("🍺 生ビール 大：¥800（来店日が2026/6/1以前）")
-else:
-    st.sidebar.info("🍺 生ビール 大：¥950（来店日が2026/6/2以降）")
-
-for category, items in MENU_PRESETS.items():
+for category, items in menus_for(visit_date).items():
     with st.sidebar.expander(category, expanded=False):
         for name, price in items:
-            # 生ビール大は来店日で価格を動的切替
-            actual_price = beer_large_price if name == "生ビール 大" else price
             if st.button(
-                f"{name}　¥{actual_price:,}",
+                f"{name}　¥{price:,}",
                 key=f"btn_{name}",
                 use_container_width=True
             ):
@@ -863,7 +888,7 @@ for category, items in MENU_PRESETS.items():
                         item["quantity"] += 1
                         break
                 else:
-                    st.session_state.cart.append({"menu_name": name, "quantity": 1, "unit_price": actual_price})
+                    st.session_state.cart.append({"menu_name": name, "quantity": 1, "unit_price": price})
                 st.rerun()
 
 # 手入力でメニュー追加
@@ -879,7 +904,7 @@ with st.sidebar.expander("✍️ 手入力でメニュー追加", expanded=False
                     item["quantity"] += manual_qty
                     break
             else:
-                st.session_state.cart.append({"menu_name": manual_name.strip(), "quantity": manual_qty, "unit_price": manual_price})
+                st.session_state.cart.append({"menu_name": manual_name.strip(), "quantity": manual_qty, "unit_price": manual_price, "manual": True})
             st.success(f"✅ {manual_name} を追加しました")
             st.rerun()
         else:
@@ -1242,8 +1267,10 @@ with tab2:
                                 edited_rows.append({"メニュー名": r["メニュー名"], "数量": new_q, "金額": unit_price * new_q})
 
                         st.markdown("**メニューを追加する（プリセット）**")
-                        all_menus   = [(name, price) for items in MENU_PRESETS.values() for name, price in items]
-                        menu_labels = [f"{n}　¥{p:,}" for n, p in all_menus]
+                        all_menus   = list(ALL_MENUS.items())
+                        _row_prices = flat_menus(row["日付"])
+                        menu_labels = [f"{n}　¥{_row_prices[n]:,}" if n in _row_prices else f"{n}（2027年から）"
+                                       for n, _ in all_menus]
                         add_sel = st.selectbox("追加メニュー", ["（追加しない）"] + menu_labels, key=f"eadd_{gid}")
                         add_qty = st.number_input("追加数量", min_value=1, max_value=99, value=1, key=f"eaddq_{gid}")
 
@@ -1252,6 +1279,9 @@ with tab2:
                         manual_add_name  = hc1.text_input("メニュー名", key=f"emanual_name_{gid}")
                         manual_add_price = hc2.number_input("単価（円）", min_value=0, max_value=1000000, value=0, step=10, key=f"emanual_price_{gid}")
                         manual_add_qty   = hc3.number_input("数量", min_value=1, max_value=99, value=1, key=f"emanual_qty_{gid}")
+
+                        edit_reprice = st.checkbox("🔄 明細の単価を来店日の価格に直す（価格を間違えて保存した場合だけ）",
+                                                   key=f"ereprice_{gid}")
 
                         st.markdown("**チラシ・常連**")
                         _cur_flyer = str(gdf["チラシ持参"].iloc[0]) if "チラシ持参" in gdf.columns and len(gdf) else ""
@@ -1269,9 +1299,15 @@ with tab2:
                         submitted_cancel = sc2.form_submit_button("❌ キャンセル")
 
                     if submitted_save:
+                        if edit_reprice:
+                            for _e in edited_rows:
+                                _c = dx.code_of(_e["メニュー名"])
+                                if _c:
+                                    _e["金額"] = dx.price_of(_c, edit_date) * _e["数量"]
                         if add_sel != "（追加しない）":
                             sel_idx  = menu_labels.index(add_sel)
-                            add_name, add_price = all_menus[sel_idx]
+                            add_name = all_menus[sel_idx][0]
+                            add_price = dx.price_of(dx.code_of(add_name), edit_date)
                             edited_rows.append({"メニュー名": add_name, "数量": add_qty, "金額": add_price * add_qty})
                         if manual_add_name.strip():
                             edited_rows.append({"メニュー名": manual_add_name.strip(), "数量": manual_add_qty, "金額": manual_add_price * manual_add_qty})

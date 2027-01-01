@@ -15,7 +15,7 @@ import csv
 import json
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 # ============================================================
@@ -93,6 +93,62 @@ MENU_CODES = {
     "R5": ("ジンジャーエール", 400), "R6": ("緑茶", 400),
 }
 
+# ------------------------------------------------------------
+# 価格改定：来店日が 2027-01-01 以降は新価格
+# 上の MENU_CODES の価格は 2026年12月31日までのもの（過去の伝票用）
+# ------------------------------------------------------------
+PRICE_CHANGE_DATE = date(2027, 1, 1)
+
+# 2027年から追加されたコード（2026年の価格はない）
+NEW_2027_CODES = {"S6", "G10", "G11", "G12"}
+MENU_CODES.update({
+    "S6": ("特上三種", 7900), "G10": ("センマイナムル", 500),
+    "G11": ("大根ナムル", 500), "G12": ("胡瓜ナムル", 500),
+})
+
+# 2027年に価格が変わる品だけ（ここにない品は据え置き）
+PRICES_2027 = {
+    "A1": 3900, "A2": 2700, "A3": 2700, "A4": 1700, "A5": 2700, "A6": 1700, "A7": 4500,
+    "E1": 3400, "E2": 1700, "E3": 1500,
+    "E4": 800, "E5": 800, "E6": 800, "E7": 800, "E8": 800, "E9": 800,
+    "S1": 23000, "S2": 44000, "S3": 9900, "S4": 6700,
+    "G1": 500, "G2": 500, "G3": 800, "G4": 800, "G5": 500, "G6": 800,
+    "F1": 900, "F2": 600, "F3": 600, "F4": 600,
+    "H2": 1000, "H3": 1300, "H4": 900, "H5": 600, "H6": 600, "H7": 1000, "H8": 500,
+}
+
+
+def to_date(value):
+    """date または "YYYY-MM-DD" を date にする。読めなければ今日。"""
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return date.today()
+
+
+def resolve_visit_date(text, today=None):
+    """伝票の日付を date にする。年がない（MM-DD）ときは、未来にならない直近の年。読めなければ None。"""
+    today = today or date.today()
+    parts = str(text or "").replace("/", "-").split("-")
+    try:
+        if len(parts) == 3:
+            d = date(int(parts[0]), int(parts[1]), int(parts[2]))
+            return d if d <= today else d.replace(year=d.year - 1)
+        if len(parts) == 2:
+            d = date(today.year, int(parts[0]), int(parts[1]))
+            return d if d <= today else d.replace(year=d.year - 1)
+    except ValueError:
+        pass
+    return None
+
+
+def is_sold(code, visit_date):
+    return code in MENU_CODES and (
+        code not in NEW_2027_CODES or to_date(visit_date) >= PRICE_CHANGE_DATE)
+
+
 # 品名 → コード（既存の ALL_MENUS と繋ぐため）
 NAME_TO_CODE = {name: code for code, (name, _) in MENU_CODES.items()}
 
@@ -106,16 +162,25 @@ def name_of(code):
     return item[0] if item else ""
 
 
-def price_of(code):
+def price_of(code, visit_date=None):
+    """来店日の時点の単価。来店日を省くと今日の価格。"""
     item = MENU_CODES.get(code)
-    return item[1] if item else None
+    if not item:
+        return None
+    d = to_date(visit_date)
+    if d >= PRICE_CHANGE_DATE:
+        return PRICES_2027.get(code, item[1])
+    if code == "J2" and d <= date(2026, 6, 1):   # 生ビール大は6/1まで800円
+        return 800
+    return item[1]
 
 
 def same_price_groups():
     """同額の品目グループ。金額での自動検証が効かない組み合わせ。"""
     g = {}
     for code, (_, price) in MENU_CODES.items():
-        g.setdefault(price, []).append(code)
+        if code not in NEW_2027_CODES:
+            g.setdefault(price, []).append(code)
     return {p: cs for p, cs in g.items() if len(cs) > 1}
 
 
@@ -127,9 +192,10 @@ def theoretical_old_accuracy():
     """
     g = {}
     for code, (_, price) in MENU_CODES.items():
-        g.setdefault(price, []).append(code)
+        if code not in NEW_2027_CODES:
+            g.setdefault(price, []).append(code)
     expected = sum(1 / len(cs) for cs in g.values() for _ in cs)
-    return expected / len(MENU_CODES)
+    return expected / sum(len(cs) for cs in g.values())
 
 
 # ============================================================
@@ -173,8 +239,10 @@ def group_label(country_name):
 
 def build_code_table_text():
     lines = []
-    for code, (name, price) in MENU_CODES.items():
-        lines.append(f"{code}: {name} ¥{price:,}")
+    for code, (name, _) in MENU_CODES.items():
+        old = ("なし" if code in NEW_2027_CODES
+               else f"¥{price_of(code, '2026-12-31'):,}")
+        lines.append(f"{code}: {name} / 2026年まで {old} / 2027年から ¥{price_of(code, PRICE_CHANGE_DATE):,}")
     return "\n".join(lines)
 
 
@@ -192,6 +260,10 @@ OCR_PROMPT_TEMPLATE = """あなたは焼肉店「新恵」の手書き伝票を�
 
 # 国籍コード表（これ以外のコードは存在しません）
 {nat_table}
+
+# 価格の選び方
+価格は来店日で決まります。来店日が2027年1月1日以降なら「2027年から」、それより前なら「2026年まで」の価格で照合してください。
+伝票に日付がない場合は、来店日を {default_date} として扱ってください（出力の visit_date は null）。
 
 # 読み取りの絶対ルール
 1. メニューコードは「アルファベット1文字 + 数字1〜2文字」の形式です（例：A1、H9、H10）。
@@ -227,7 +299,7 @@ OCR_PROMPT_TEMPLATE = """あなたは焼肉店「新恵」の手書き伝票を�
 
 # 出力形式（このJSONのみ。説明文や```は不要）
 {{
-  "visit_date": "2026-07-15",
+  "visit_date": "07-15",
   "visit_time": "19:30",
   "table_num": "3",
   "num_people": 2,
@@ -245,7 +317,7 @@ OCR_PROMPT_TEMPLATE = """あなたは焼肉店「新恵」の手書き伝票を�
   **自信がないのに high と書くことが、このシステムで最も避けたい失敗です。**
 - note: 迷った理由を短く記述（例: "A1かA4か不明瞭"）
 - amount: 読み取れない場合は null
-- visit_date: 年が書かれていない場合は年を省いて "MM-DD" でも構いません
+- visit_date: 年が伝票に書かれていない場合は、年を推測せず必ず "MM-DD" にしてください
 """
 
 
@@ -255,8 +327,9 @@ def build_nationality_table_text():
     )
 
 
-def build_ocr_prompt():
+def build_ocr_prompt(default_date=None):
     return OCR_PROMPT_TEMPLATE.format(
+        default_date=to_date(default_date).isoformat(),
         code_table=build_code_table_text(),
         nat_table=build_nationality_table_text(),
     )
@@ -284,12 +357,15 @@ def parse_ocr_response(raw_text):
     return data
 
 
-def validate_ocr(result):
+def validate_ocr(result, visit_date=None):
     """
     読み取り結果を検証し、警告文のリストを返す。
     result は辞書（新形式）でも配列（明細のみ）でも受け取れる。
     """
     warnings = []
+    if visit_date is None and isinstance(result, dict):
+        visit_date = resolve_visit_date(result.get("visit_date"))
+    visit_date = to_date(visit_date)
     if isinstance(result, dict):
         items = result.get("items", [])
         # ヘッダー項目の検証
@@ -319,7 +395,9 @@ def validate_ocr(result):
             warnings.append(f"{i}行目: 「{code}」はコード表に存在しません")
             continue
 
-        expected = price_of(code) * qty
+        if not is_sold(code, visit_date):
+            warnings.append(f"{i}行目: {code}（{name_of(code)}）は2027年からのメニューです。来店日を確認してください")
+        expected = price_of(code, visit_date) * qty
         if amount is not None and amount != expected:
             warnings.append(
                 f"{i}行目: {code}（{name_of(code)}）× {qty} は ¥{expected:,} のはずですが "
@@ -334,7 +412,7 @@ def validate_ocr(result):
     # 合計金額の照合
     if isinstance(result, dict) and result.get("total"):
         calc = sum(
-            (price_of(it.get("code", "")) or 0) * (it.get("quantity") or 1)
+            (price_of(it.get("code", ""), visit_date) or 0) * (it.get("quantity") or 1)
             for it in items if it.get("code") in MENU_CODES
         )
         if calc and calc != result["total"]:
@@ -664,7 +742,11 @@ def render_batch_tab(st, pd, add_order, all_menus, nationalities,
     elapsed = cache["elapsed"]
 
     with col_edit:
-        warnings = validate_ocr(result)
+        date_default = (resolve_visit_date(header.get("visit_date"))
+                        or st.session_state.get("batch_last_date", date_mod.today()))
+        visit_date = st.date_input("来店日（価格はこの日付で決まります）",
+                                   value=date_default, key=f"bd_{idx}")
+        warnings = validate_ocr(result, visit_date)
         if warnings:
             for w in warnings:
                 st.warning(w)
@@ -702,7 +784,7 @@ def render_batch_tab(st, pd, add_order, all_menus, nationalities,
         valid = edited[edited["コード"].isin(MENU_CODES.keys())].copy()
         if len(valid):
             valid["小計"] = valid.apply(
-                lambda r: price_of(r["コード"]) * int(r["数量"]), axis=1)
+                lambda r: price_of(r["コード"], visit_date) * int(r["数量"]), axis=1)
             st.metric("合計", f"¥{int(valid['小計'].sum()):,}")
 
     st.markdown("---")
@@ -710,21 +792,8 @@ def render_batch_tab(st, pd, add_order, all_menus, nationalities,
     # --- 来店情報（AIが読んだ値を初期値にする。読めなければ前の伝票を引き継ぐ） ---
     st.markdown("##### 来店情報（AIが読み取った値です。違っていれば直してください）")
 
-    # 日付
-    ai_date = header.get("visit_date")
-    date_default = st.session_state.get("batch_last_date", date_mod.today())
-    if ai_date:
-        try:
-            parts = str(ai_date).split("-")
-            if len(parts) == 3:
-                date_default = date_mod(int(parts[0]), int(parts[1]), int(parts[2]))
-            elif len(parts) == 2:
-                date_default = date_mod(date_default.year, int(parts[0]), int(parts[1]))
-        except (ValueError, TypeError):
-            pass
-
     c1, c2, c3, c4, c5 = st.columns(5)
-    visit_date = c1.date_input("来店日", value=date_default, key=f"bd_{idx}")
+    c1.markdown(f"来店日  \n**{visit_date}**")
     visit_time = c2.text_input(
         "来店時間", value=header.get("visit_time") or "", key=f"btm_{idx}",
         placeholder="19:30")
@@ -783,7 +852,7 @@ def render_batch_tab(st, pd, add_order, all_menus, nationalities,
         menu_items = [
             (name_of(r["コード"]),
              int(r["数量"]),
-             (all_menus.get(name_of(r["コード"]), price_of(r["コード"])) or 0) * int(r["数量"]))
+             price_of(r["コード"], visit_date) * int(r["数量"]))
             for _, r in valid.iterrows()
         ]
         # 画像ファイル名（拡張子なし）を注文データに残す。例: 20260825-1.jpg → 20260825-1
@@ -821,7 +890,7 @@ def render_batch_tab(st, pd, add_order, all_menus, nationalities,
         menu_items = [
             (name_of(r["コード"]),
              int(r["数量"]),
-             (all_menus.get(name_of(r["コード"]), price_of(r["コード"])) or 0) * int(r["数量"]))
+             price_of(r["コード"], visit_date) * int(r["数量"]))
             for _, r in valid.iterrows()
         ] or [PROVISIONAL_PLACEHOLDER_ITEM]
         add_order(visit_date, table_num, nationality, num_people,
